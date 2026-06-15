@@ -2,18 +2,21 @@
 """scikit-fem sample: 3D workpiece CB-ROM with explicit RBE3 reference points.
 
 Each fixture owns a virtual reference point at the centroid of its contact patch.
-The reference point has three translational DOFs.  It is connected to workpiece
-surface nodes by exact linear RBE3-style MPC constraints,
+The reference point has six rigid-body DOFs: three translations and three
+rotations.  It is connected to workpiece surface nodes by exact linear
+RBE3-style MPC constraints,
 
-    u_ref - sum_i w_i u_i = 0.
+    q_ref - B @ u_wp = 0,  q_ref = [u_ref_x, u_ref_y, u_ref_z, rx, ry, rz].
+
+The matrix B recovers the best-fit rigid motion of the contact patch by
+weighted least squares:
+
+    u_i ~= u_ref + theta_ref x (x_i - x_ref).
 
 The preload spring is applied to the reference point DOF, not directly to the
 weighted workpiece row.  Therefore fixture activation only changes a small
 reference-point spring term.  The RBE3 constraints are handled with Lagrange
 multipliers in both the full model and the CB-ROM.
-
-This is still a translational RBE3.  Rotational RBE3 terms can be added later by
-replacing the weighted average matrix with a 6-DOF least-squares recovery.
 """
 
 from __future__ import annotations
@@ -31,6 +34,9 @@ import numpy as np
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/cvae4co-matplotlib")
 
 from component_geometry import fixture_case_sets, fixture_specs, make_notched_workpiece_mesh
+
+REFERENCE_DOFS_PER_FIXTURE = 6
+TRANSLATION_DOFS = 3
 
 
 @dataclass(frozen=True)
@@ -180,30 +186,64 @@ def make_preload_fixture(
     )
 
 
-def rbe3_average_matrix(part: ElasticPart, fixture: PreloadFixture) -> np.ndarray:
-    """Build B such that B @ u_wp is the 3D weighted patch displacement.
+def _skew(vector: np.ndarray) -> np.ndarray:
+    x, y, z = np.asarray(vector, dtype=float)
+    return np.asarray(
+        [
+            [0.0, -z, y],
+            [z, 0.0, -x],
+            [-y, x, 0.0],
+        ],
+        dtype=float,
+    )
+
+
+def rbe3_rigid_motion_matrix(part: ElasticPart, fixture: PreloadFixture) -> np.ndarray:
+    """Build B such that B @ u_wp is the 6D weighted best-fit patch motion.
 
     The explicit reference point is constrained by
 
-        u_ref - B @ u_wp = 0.
+        q_ref - B @ u_wp = 0.
 
-    This is the translational part of an RBE3.
+    q_ref contains three translations followed by three small rotations.  For
+    each contact node, the least-squares fit uses
+
+        u_i ~= u_ref + theta_ref x (x_i - x_ref).
+
+    The returned operator is dense because the ROM projection uses it directly.
     """
 
-    b = np.zeros((3, part.stiffness.shape[0]), dtype=float)
-    for node, weight in zip(fixture.contact_nodes, fixture.weights, strict=True):
+    contact_nodes = np.asarray(fixture.contact_nodes, dtype=np.int64)
+    weights = np.asarray(fixture.weights, dtype=float)
+    weights = weights / np.sum(weights)
+
+    a = np.zeros((TRANSLATION_DOFS * contact_nodes.size, REFERENCE_DOFS_PER_FIXTURE), dtype=float)
+    weighted_selector = np.zeros((TRANSLATION_DOFS * contact_nodes.size, part.stiffness.shape[0]), dtype=float)
+
+    for local, (node, weight) in enumerate(zip(contact_nodes, weights, strict=True)):
+        row = slice(TRANSLATION_DOFS * local, TRANSLATION_DOFS * local + TRANSLATION_DOFS)
+        relative_point = part.points[int(node)] - fixture.reference_point
+        a[row, :TRANSLATION_DOFS] = np.eye(TRANSLATION_DOFS)
+        a[row, TRANSLATION_DOFS:] = -_skew(relative_point)
         for component in range(3):
-            b[component, int(part.nodal_dofs[component, node])] += weight
-    return b
+            weighted_selector[TRANSLATION_DOFS * local + component, int(part.nodal_dofs[component, node])] = weight
+
+    normal_matrix = a.T @ (weights.repeat(TRANSLATION_DOFS)[:, None] * a)
+    recovery = np.linalg.pinv(normal_matrix) @ a.T
+    return recovery @ weighted_selector
 
 
 def reference_dof_offset(part: ElasticPart, fixture_index: int) -> int:
-    return int(part.stiffness.shape[0] + 3 * fixture_index)
+    return int(part.stiffness.shape[0] + REFERENCE_DOFS_PER_FIXTURE * fixture_index)
 
 
 def reference_dofs(part: ElasticPart, fixture_index: int) -> np.ndarray:
     offset = reference_dof_offset(part, fixture_index)
-    return np.asarray([offset, offset + 1, offset + 2], dtype=np.int64)
+    return np.arange(offset, offset + REFERENCE_DOFS_PER_FIXTURE, dtype=np.int64)
+
+
+def reference_translation_dofs(part: ElasticPart, fixture_index: int) -> np.ndarray:
+    return reference_dofs(part, fixture_index)[:TRANSLATION_DOFS]
 
 
 def assemble_reference_preload(
@@ -213,13 +253,13 @@ def assemble_reference_preload(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return spring additions on explicit reference point DOFs."""
 
-    n_aug = part.stiffness.shape[0] + 3 * len(fixtures)
+    n_aug = part.stiffness.shape[0] + REFERENCE_DOFS_PER_FIXTURE * len(fixtures)
     delta_k = np.zeros((n_aug, n_aug), dtype=float)
     delta_f = np.zeros(n_aug, dtype=float)
     for fixture_index, fixture in enumerate(fixtures):
         if fixture.name not in active_names:
             continue
-        r = reference_dofs(part, fixture_index)
+        r = reference_translation_dofs(part, fixture_index)
         d = fixture.direction / max(np.linalg.norm(fixture.direction), 1e-15)
         delta_k[np.ix_(r, r)] += fixture.stiffness * np.outer(d, d)
         delta_f[r] += fixture.stiffness * fixture.target_displacement * d
@@ -230,12 +270,15 @@ def build_rbe3_constraint_matrix(part: ElasticPart, fixtures: list[PreloadFixtur
     """Build C for all fixture constraints C @ [u_wp, u_ref_all] = 0."""
 
     n_wp = part.stiffness.shape[0]
-    n_aug = n_wp + 3 * len(fixtures)
-    c = np.zeros((3 * len(fixtures), n_aug), dtype=float)
+    n_aug = n_wp + REFERENCE_DOFS_PER_FIXTURE * len(fixtures)
+    c = np.zeros((REFERENCE_DOFS_PER_FIXTURE * len(fixtures), n_aug), dtype=float)
     for fixture_index, fixture in enumerate(fixtures):
-        rows = slice(3 * fixture_index, 3 * fixture_index + 3)
-        c[rows, :n_wp] = -rbe3_average_matrix(part, fixture)
-        c[rows, reference_dofs(part, fixture_index)] = np.eye(3)
+        rows = slice(
+            REFERENCE_DOFS_PER_FIXTURE * fixture_index,
+            REFERENCE_DOFS_PER_FIXTURE * fixture_index + REFERENCE_DOFS_PER_FIXTURE,
+        )
+        c[rows, :n_wp] = -rbe3_rigid_motion_matrix(part, fixture)
+        c[rows, reference_dofs(part, fixture_index)] = np.eye(REFERENCE_DOFS_PER_FIXTURE)
     return c
 
 
@@ -275,7 +318,12 @@ def solve_full_preload(
     k_aug = block_diag(
         (
             part.stiffness.tocsc(),
-            np.zeros((3 * len(fixtures), 3 * len(fixtures))),
+            np.zeros(
+                (
+                    REFERENCE_DOFS_PER_FIXTURE * len(fixtures),
+                    REFERENCE_DOFS_PER_FIXTURE * len(fixtures),
+                )
+            ),
         ),
         format="csc",
     ).toarray()
@@ -401,21 +449,22 @@ def precompute_reduced_preload_fixtures(
     The reduced unknown vector is [q_rom, u_ref_all].
     For each fixture, the projected constraint is
 
-        u_ref - B V q_rom = 0.
+        q_ref - B V q_rom = 0.
     """
 
     reduced = []
     n_rom = rom.stiffness.shape[0]
-    n_ref = 3 * len(fixtures)
+    n_ref = REFERENCE_DOFS_PER_FIXTURE * len(fixtures)
     for fixture_index, fixture in enumerate(fixtures):
-        c_rom = np.zeros((3, n_rom + n_ref), dtype=float)
-        c_rom[:, :n_rom] = -(rbe3_average_matrix(part, fixture) @ rom.basis)
-        local_ref = slice(n_rom + 3 * fixture_index, n_rom + 3 * fixture_index + 3)
-        c_rom[:, local_ref] = np.eye(3)
+        c_rom = np.zeros((REFERENCE_DOFS_PER_FIXTURE, n_rom + n_ref), dtype=float)
+        c_rom[:, :n_rom] = -(rbe3_rigid_motion_matrix(part, fixture) @ rom.basis)
+        ref_start = n_rom + REFERENCE_DOFS_PER_FIXTURE * fixture_index
+        local_ref = slice(ref_start, ref_start + REFERENCE_DOFS_PER_FIXTURE)
+        c_rom[:, local_ref] = np.eye(REFERENCE_DOFS_PER_FIXTURE)
         reduced.append(
             ReducedPreloadFixture(
                 name=fixture.name,
-                ref_dofs=np.asarray([n_rom + 3 * fixture_index + i for i in range(3)], dtype=np.int64),
+                ref_dofs=np.arange(ref_start, ref_start + REFERENCE_DOFS_PER_FIXTURE, dtype=np.int64),
                 constraint_matrix_rom=c_rom,
             )
         )
@@ -433,7 +482,7 @@ def solve_rom_preload(
     """Solve ROM with direct workpiece external force and fixture preload springs."""
 
     n_rom = rom.stiffness.shape[0]
-    n_ref = 3 * len(fixtures)
+    n_ref = REFERENCE_DOFS_PER_FIXTURE * len(fixtures)
 
     k = np.zeros((n_rom + n_ref, n_rom + n_ref), dtype=float)
     k[:n_rom, :n_rom] = rom.stiffness
@@ -456,10 +505,8 @@ def solve_rom_preload(
         if fixture.name not in active_names:
             continue
 
-        r = np.asarray(
-            [n_rom + 3 * fixture_index + i for i in range(3)],
-            dtype=np.int64,
-        )
+        ref_start = n_rom + REFERENCE_DOFS_PER_FIXTURE * fixture_index
+        r = np.arange(ref_start, ref_start + TRANSLATION_DOFS, dtype=np.int64)
         d = fixture.direction / max(np.linalg.norm(fixture.direction), 1e-15)
 
         k[np.ix_(r, r)] += fixture.stiffness * np.outer(d, d)
@@ -486,7 +533,7 @@ def report_fixture_forces(part: ElasticPart, fixtures: list[PreloadFixture], act
             continue
         u_ref = reference_displacement(part, fixture_index, u)
         direction = fixture.direction / max(np.linalg.norm(fixture.direction), 1e-15)
-        u_rep = float(direction @ u_ref)
+        u_rep = float(direction @ u_ref[:TRANSLATION_DOFS])
         force = float(direction @ preload_force_vector(fixture, u_ref))
         rows.append(f"{fixture.name}: u_ref={u_ref}, preload_force={force:+.6e}")
     return rows
@@ -555,7 +602,7 @@ def displacement_point_vectors(part: ElasticPart, displacement: np.ndarray) -> n
 
 def preload_force_vector(fixture: PreloadFixture, reference_u: np.ndarray) -> np.ndarray:
     d = fixture.direction / max(np.linalg.norm(fixture.direction), 1e-15)
-    representative_u = float(d @ reference_u)
+    representative_u = float(d @ reference_u[:TRANSLATION_DOFS])
     return fixture.stiffness * (fixture.target_displacement - representative_u) * d
 
 
@@ -667,8 +714,8 @@ def write_displacement_vtu(
         full_ref = reference_displacement(part, fixture_index, full_augmented_u)
         rom_ref = reference_displacement(part, fixture_index, rom_augmented_u)
 
-        full_vectors.append(np.tile(full_ref, (mesh.p.shape[1], 1)))
-        rom_vectors.append(np.tile(rom_ref, (mesh.p.shape[1], 1)))
+        full_vectors.append(np.tile(full_ref[:TRANSLATION_DOFS], (mesh.p.shape[1], 1)))
+        rom_vectors.append(np.tile(rom_ref[:TRANSLATION_DOFS], (mesh.p.shape[1], 1)))
 
         # Preload spring force acting on the fixture reference DOF.
         full_preload_force = preload_force_vector(fixture, full_ref)
@@ -904,7 +951,7 @@ def evaluate_rbe3_preload_sample(
                 continue
             u_ref = reference_displacement(part, fixture_index, full_u)
             direction = fixture.direction / max(np.linalg.norm(fixture.direction), 1e-15)
-            u_rep = float(direction @ u_ref)
+            u_rep = float(direction @ u_ref[:TRANSLATION_DOFS])
             preload_force = float(direction @ preload_force_vector(fixture, u_ref))
             force_rows.append(
                 {
@@ -916,6 +963,9 @@ def evaluate_rbe3_preload_sample(
                     "reference_displacement_x": float(u_ref[0]),
                     "reference_displacement_y": float(u_ref[1]),
                     "reference_displacement_z": float(u_ref[2]),
+                    "reference_rotation_x": float(u_ref[3]),
+                    "reference_rotation_y": float(u_ref[4]),
+                    "reference_rotation_z": float(u_ref[5]),
                     "representative_displacement": float(u_rep),
                     "preload_force": float(preload_force),
                 }
@@ -938,6 +988,7 @@ def evaluate_rbe3_preload_sample(
         "workpiece_internal_dofs": int(rom.internal_dofs.size),
         "spatial_321_fixed_dofs": fixed_dofs.tolist(),
         "n_rbe3_reference_points": len(fixtures),
+        "rbe3_reference_dofs_per_point": REFERENCE_DOFS_PER_FIXTURE,
         "n_reduced_fixture_operators": len(reduced_fixtures),
         "rom_build_seconds": float(rom_build_seconds),
         "rows": rows,
@@ -987,6 +1038,7 @@ def main() -> None:
     print("workpiece master dofs:", summary["workpiece_master_dofs"])
     print("workpiece internal dofs:", summary["workpiece_internal_dofs"])
     print("3D 3-2-1 fixed dofs:", summary["spatial_321_fixed_dofs"])
+    print("RBE3 reference dofs per point:", summary["rbe3_reference_dofs_per_point"])
     print("precomputed reduced fixture operators:", summary["n_reduced_fixture_operators"])
     print("ROM build seconds:", f"{summary['rom_build_seconds']:.6e}")
     print()
